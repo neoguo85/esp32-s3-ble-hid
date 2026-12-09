@@ -16,6 +16,9 @@
     python3 send_clipboard.py --clear        # 清空板子上的文本
     python3 send_clipboard.py --scan         # 只扫描附近的板子
 
+同房间有多块板子时用 --name 指定发哪一块（名字前缀需为 ESP32_HID_KEY）：
+    python3 send_clipboard.py --name ESP32_HID_KEY_HSH --text "abc"
+
 含中文 / emoji / Tab 等板子打不出来的字符时默认拦下不发送，并给出行列位置。
     --strip   剔掉这些字符后再发
     --force   原样发送（板子会跳过这些字符，输出会缺字）
@@ -45,7 +48,7 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-DEVICE_NAME = "ESP32_HID_KEY"
+DEVICE_PREFIX = "ESP32_HID_KEY"   # 固件 BLE_NAME 以此为前缀即可，如 ESP32_HID_KEY_HSH
 RX_CHAR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 TX_CHAR = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
@@ -101,19 +104,46 @@ def guard(text: str, *, force: bool = False, strip: bool = False) -> str:
     raise SystemExit(2)
 
 
-async def find_device(timeout: float = 10.0):
-    dev = await BleakScanner.find_device_by_name(DEVICE_NAME, timeout=timeout)
-    if dev is None:
+async def find_device(timeout: float = 10.0, want: str = ""):
+    """按前缀找板子；want 非空时按完整名字精确选。
+
+    固件里的 BLE_NAME 只要以 DEVICE_PREFIX 开头就能认出来。同房间有多块板子时
+    必须用 --name 指定，否则这里会直接报错并列出候选，避免发错机器。
+    """
+    found = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    boards = []
+    for dev, adv in found.values():
+        name = adv.local_name or dev.name or ""
+        if name.startswith(DEVICE_PREFIX):
+            boards.append((name, dev))
+    boards.sort(key=lambda b: (b[0], b[1].address))
+
+    if want:
+        hits = [d for n, d in boards if n == want]
+        if not hits:
+            raise SystemExit(
+                f"找不到名为 {want} 的板子。"
+                f"扫到的有：{', '.join(n for n, _ in boards) or '无'}"
+            )
+        return hits[0]
+
+    if not boards:
         raise SystemExit(
-            f"找不到 {DEVICE_NAME}。检查：板子是否上电、是否已被别的设备连走、"
+            f"找不到 {DEVICE_PREFIX}* 的板子。检查：板子是否上电、是否已被别的设备连走、"
             f"本机蓝牙是否打开。"
         )
-    return dev
+    if len(boards) > 1:
+        listing = "\n".join(f"    {n}  ({d.address})" for n, d in boards)
+        raise SystemExit(
+            f"扫到 {len(boards)} 块板子，无法确定发哪一块：\n{listing}\n"
+            f"用 --name <名字> 指定其中一块。"
+        )
+    return boards[0][1]
 
 
-async def send_bytes(data: bytes) -> None:
-    print(f"· 寻找 {DEVICE_NAME} …")
-    dev = await find_device()
+async def send_bytes(data: bytes, want: str = "") -> None:
+    print(f"· 寻找 {DEVICE_PREFIX}* …")
+    dev = await find_device(want=want)
     print(f"· 已发现 {dev.name} ({dev.address})，连接中 …")
 
     ack: asyncio.Future = asyncio.get_event_loop().create_future()
@@ -159,15 +189,20 @@ async def send_bytes(data: bytes) -> None:
 
 async def scan():
     print("扫描 BLE 设备 8 秒 …")
-    devices = await BleakScanner.discover(timeout=8.0)
-    for d in devices:
-        mark = "  ← 目标板子" if d.name == DEVICE_NAME else ""
-        print(f"  {d.name or '(无名)'}  {d.address}{mark}")
-    if not any(d.name == DEVICE_NAME for d in devices):
-        print(f"\n没扫到 {DEVICE_NAME}。确认板子已上电且没被别的设备连着。")
+    devices = await BleakScanner.discover(timeout=8.0, return_adv=True)
+    hits = 0
+    for dev, adv in devices.values():
+        name = adv.local_name or dev.name or ""
+        hit = name.startswith(DEVICE_PREFIX)
+        hits += 1 if hit else 0
+        print(f"  {name or '(无名)'}  {dev.address}{'  <-- 板子' if hit else ''}")
+    if hits == 0:
+        print(f"\n没扫到 {DEVICE_PREFIX}*。确认板子已上电且没被别的设备连着。")
+    elif hits > 1:
+        print(f"\n扫到 {hits} 块板子。发送时用 --name <名字> 指定发哪一块。")
 
 
-async def watch(interval: float, force: bool = False, strip: bool = False):
+async def watch(interval: float, force: bool = False, strip: bool = False, want: str = ""):
     print(f"监听剪贴板（每 {interval}s 检查一次），Ctrl-C 结束。")
     last = hashlib.md5(read_clipboard()).hexdigest()
     print(f"· 当前剪贴板基线 {last[:8]}，复制新内容后会自动发送。")
@@ -189,7 +224,7 @@ async def watch(interval: float, force: bool = False, strip: bool = False):
             print("    （这一条跳过，监听继续）")
             continue
         try:
-            await send_bytes(text.encode("utf-8"))
+            await send_bytes(text.encode("utf-8"), want=want)
         except Exception as e:
             print(f"[X] 发送失败：{e}")
 
@@ -205,6 +240,8 @@ def main():
     ap.add_argument("--interval", type=float, default=0.8, help="watch 模式的轮询间隔秒数")
     ap.add_argument("--strip", action="store_true", help="剔除板子打不出来的字符后再发")
     ap.add_argument("--force", action="store_true", help="含不支持字符也照样发（会缺字）")
+    ap.add_argument("--name", default="", metavar="BLE_NAME",
+                    help="指定板子名（多块板子时必填），如 ESP32_HID_KEY_HSH")
     args = ap.parse_args()
 
     if args.scan:
@@ -213,7 +250,7 @@ def main():
 
     if args.watch:
         try:
-            asyncio.run(watch(args.interval, args.force, args.strip))
+            asyncio.run(watch(args.interval, args.force, args.strip, args.name))
         except KeyboardInterrupt:
             print("\n已退出监听。")
         return
@@ -238,7 +275,7 @@ def main():
         data = text.encode("utf-8")
         print(f"· 待发送 {len(text)} 字符 / {len(data)} 字节")
 
-    asyncio.run(send_bytes(b"" if args.clear else data))
+    asyncio.run(send_bytes(b"" if args.clear else data, want=args.name))
 
 
 if __name__ == "__main__":

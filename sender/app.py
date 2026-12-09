@@ -35,7 +35,9 @@ except ImportError:
 
 import hid_chars
 
-DEVICE_NAME = "ESP32_HID_KEY"
+# 固件里的 BLE_NAME 只要以这个前缀开头就能被认出来，例如 ESP32_HID_KEY_HSH。
+# 多块板子时各自加不同后缀即可，sender 不用改代码。
+DEVICE_PREFIX = "ESP32_HID_KEY"
 RX_CHAR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 TX_CHAR = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
@@ -66,6 +68,27 @@ def _app_support_dir() -> str:
 
 APP_SUPPORT = _app_support_dir()
 HISTORY_FILE = os.path.join(APP_SUPPORT, "history.json")
+SETTINGS_FILE = os.path.join(APP_SUPPORT, "settings.json")
+
+
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(d: dict):
+    try:
+        os.makedirs(APP_SUPPORT, exist_ok=True)
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_FILE)
+    except Exception:
+        pass
 
 
 def _resource(*parts) -> str:
@@ -196,28 +219,51 @@ class BleWorker(threading.Thread):
         self.emit("status", ("已断开", "gray"))
         self.emit("log", "板子断开连接")
 
-    async def connect(self):
+    async def scan_boards(self):
+        """只负责发现，选哪块交给界面决定（同房间多块板子时不能瞎猜）。"""
         self.emit("status", ("扫描中 …", "orange"))
-        self.emit("log", f"扫描 {DEVICE_NAME} …")
+        self.emit("log", f"扫描 {DEVICE_PREFIX}* …")
         try:
-            dev = await BleakScanner.find_device_by_name(DEVICE_NAME, timeout=SCAN_TIMEOUT)
+            found = await BleakScanner.discover(timeout=SCAN_TIMEOUT, return_adv=True)
         except Exception as e:
             self.emit("status", ("扫描失败", "red"))
             self.emit("log", f"✗ 扫描出错：{e}")
-            return
-        if dev is None:
-            self.emit("status", ("未找到板子", "red"))
-            self.emit("log", "✗ 没扫到板子。确认已上电、没被别的设备连着、Mac 蓝牙已开")
+            self.emit("boards", [])
             return
 
-        self.emit("log", f"发现 {dev.name}（{dev.address}），连接中 …")
+        boards = []
+        for dev, adv in found.values():
+            name = adv.local_name or dev.name or ""
+            if name.startswith(DEVICE_PREFIX):
+                boards.append((name, dev.address, dev))
+        boards.sort(key=lambda b: (b[0], b[1]))
+
+        names = [b[0] for b in boards]
+        if len(names) != len(set(names)):
+            self.emit("log", "⚠ 有两块板子用了同一个 BLE 名字，靠名字分不开，"
+                             "建议给各自的 BLE_NAME 加不同后缀")
+        if boards:
+            self.emit("log", f"扫到 {len(boards)} 块："
+                             + "、".join(f"{n}（{a}）" for n, a, _ in boards))
+        self.emit("boards", boards)
+
+    async def connect(self, dev):
+        if self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+
+        name = dev.name or dev.address
+        self.emit("log", f"连接 {name}（{dev.address}）…")
         self.emit("status", ("连接中 …", "orange"))
         try:
             self.client = BleakClient(dev, disconnected_callback=self.on_disconnect)
             await self.client.connect()
             await self.client.start_notify(TX_CHAR, self.on_notify)
             self.emit("status", ("已连接 · 就绪", "green"))
-            self.emit("log", "✓ 已连接")
+            self.emit("log", f"✓ 已连接 {name}")
         except Exception as e:
             self.client = None
             self.emit("status", ("连接失败", "red"))
@@ -306,6 +352,8 @@ class App:
         self.watching = False
         self.watch_job = None
         self.progress = None
+        self.boards = []        # [(name, address, BLEDevice)]
+        self.picking = False    # 程序回填下拉框时不要触发切换连接
 
         self.worker = BleWorker(self.ui_queue)
         self.worker.start()
@@ -355,6 +403,12 @@ class App:
 
         self.status_label = ttk.Label(bar, text="未连接", font=self.f_bold)
         self.status_label.pack(side="left")
+
+        # 多块板子在同一房间时，靠名字区分；这里给一个显式选择入口，
+        # 避免「先扫到哪块就连哪块」这种瞎猜
+        self.board_combo = ttk.Combobox(bar, state="readonly", width=24, values=[])
+        self.board_combo.pack(side="left", padx=(14, 0))
+        self.board_combo.bind("<<ComboboxSelected>>", self.on_pick_board)
 
         self.scan_btn = ttk.Button(bar, text="扫描板子", command=self.on_scan)
         self.scan_btn.pack(side="right")
@@ -593,7 +647,48 @@ class App:
     def on_scan(self):
         self.scan_btn.configure(state="disabled")
         self.progress.configure(value=0)
-        self.worker.submit(self.worker.connect())
+        self.worker.submit(self.worker.scan_boards())
+
+    def _on_boards(self, boards):
+        """扫描结果落到下拉框；优先连上次用的那块。"""
+        self.boards = boards
+        names = [b[0] for b in boards]
+        dup = len(names) != len(set(names))
+        labels = [f"{n} · {a[-5:]}" if dup else n for n, a, _ in boards]
+
+        self.picking = True
+        self.board_combo.configure(values=labels)
+        if not labels:
+            self.board_combo.set("")
+        self.picking = False
+
+        if not boards:
+            self.set_status("未找到板子", "red")
+            self.log(f"✗ 没扫到 {DEVICE_PREFIX}* 的板子。确认已上电、"
+                     f"没被别的设备连着、蓝牙已开")
+            return
+
+        last = load_settings().get("last_board", "")
+        idx = 0
+        for i, (n, a, _) in enumerate(boards):
+            if n == last or a == last:
+                idx = i
+                break
+        self.picking = True
+        self.board_combo.current(idx)
+        self.picking = False
+        self.worker.submit(self.worker.connect(boards[idx][2]))
+
+    def on_pick_board(self, _evt=None):
+        if self.picking or not self.boards:
+            return
+        i = self.board_combo.current()
+        if i < 0 or i >= len(self.boards):
+            return
+        name, addr, dev = self.boards[i]
+        save_settings({"last_board": name})
+        self.log(f"切换到 {name}（{addr}）")
+        self.worker.submit(self.worker.connect(dev))
 
     def on_disconnect(self):
         self.worker.submit(self.worker.disconnect())
@@ -650,6 +745,8 @@ class App:
                 if kind == "status":
                     self.set_status(*payload)
                     self.scan_btn.configure(state="normal")
+                elif kind == "boards":
+                    self._on_boards(payload)
                 elif kind == "log":
                     self.log(payload)
                 elif kind == "progress":
@@ -694,6 +791,7 @@ def main():
             "log": (app.log_text.winfo_width(), app.log_text.winfo_height()),
             "scan btn": (app.scan_btn.winfo_width(), app.scan_btn.winfo_height()),
             "send btn": (app.send_btn.winfo_width(), app.send_btn.winfo_height()),
+            "board sel": (app.board_combo.winfo_width(), app.board_combo.winfo_height()),
         }
         for name, (w, h) in widgets.items():
             flag = "ok" if w > 20 and h > 10 else "!! BAD SIZE"

@@ -25,9 +25,11 @@ USBHIDKeyboard Keyboard;
 // ---------------- 可调参数 ----------------
 
 #define BTN_BOOT 0
-#define BLE_NAME "ESP32_HID_KEY"
+// 多块板子同时在场时，只有这一行需要改成不同后缀（前缀必须保持 ESP32_HID_KEY），
+// 例如第二块用 "ESP32_HID_KEY_HOME"。同名会导致控制机分不清，发错板子。
+#define BLE_NAME "ESP32_HID_KEY_HSH"
 
-static const int CHAR_DELAY = 80;   // 字符间隔 ms（远程桌面/VPC 漏字就调大）
+static const int CHAR_DELAY = 20;   // 字符间隔 ms（远程桌面/VPC 漏字就调大）
 static const int HOLD_DELAY = 20;   // 按键保持 ms
 static const unsigned long DEBOUNCE = 300;
 static const size_t MAX_TEXT = 64 * 1024;   // 上限 64KB（约 6 万字），再大容易 malloc 失败
